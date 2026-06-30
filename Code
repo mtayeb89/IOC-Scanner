@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""
+IOC Scanner
+===========
+A Digital Forensics & Incident Response (DFIR) / Threat Hunting utility that
+recursively scans a folder for Indicators of Compromise (IOCs), including:
+
+    - File hashes (MD5 / SHA1 / SHA256) compared against a known-bad hash list
+    - Known malicious domains (compared against a domain blocklist)
+    - IPv4 addresses
+    - Email addresses
+    - Bitcoin (BTC) wallet addresses
+    - Generic API keys
+    - AWS Access Key IDs / Secret Access Keys
+    - JWT (JSON Web Token) tokens
+
+Copyright (c) Mahmoud Eltayeb
+License: MIT (see LICENSE file)
+
+Usage:
+    python ioc_scanner.py /path/to/folder
+    python ioc_scanner.py /path/to/folder --output report.json
+    python ioc_scanner.py /path/to/folder --bad-hashes bad_hashes.txt --bad-domains bad_domains.txt
+"""
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass, field, asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Set
+
+# --------------------------------------------------------------------------- #
+# Constants & Regex Patterns
+# --------------------------------------------------------------------------- #
+
+__author__ = "Mahmoud Eltayeb"
+__copyright__ = "Copyright (c) Mahmoud Eltayeb"
+__license__ = "MIT"
+__version__ = "1.0.0"
+
+# Maximum file size (in bytes) to read as text when scanning for textual IOCs.
+# Prevents the scanner from trying to load huge binaries fully into memory.
+MAX_TEXT_SCAN_SIZE = 25 * 1024 * 1024  # 25 MB
+
+# Chunk size used when computing file hashes (streamed, not loaded fully).
+HASH_CHUNK_SIZE = 65536  # 64 KB
+
+# File extensions that are skipped for *textual* IOC scanning (still hashed).
+BINARY_SKIP_EXTENSIONS = {
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".png", ".jpg", ".jpeg",
+    ".gif", ".bmp", ".ico", ".mp3", ".mp4", ".avi", ".mov", ".zip",
+    ".rar", ".7z", ".gz", ".tar", ".pdf", ".iso",
+}
+
+# Regular expression patterns for each IOC type.
+# Each pattern is intentionally conservative to reduce false positives while
+# remaining broadly applicable across log files, scripts, and configs.
+PATTERNS: Dict[str, re.Pattern] = {
+    "ipv4": re.compile(
+        r"\b(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}"
+        r"(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\b"
+    ),
+    "email": re.compile(
+        r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+    ),
+    "domain": re.compile(
+        r"\b(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+        r"(?:[A-Za-z]{2,24})\b"
+    ),
+    "btc_wallet": re.compile(
+        r"\b(?:bc1[a-zA-HJ-NP-Z0-9]{25,39}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b"
+    ),
+    "aws_access_key": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    "aws_secret_key": re.compile(
+        r"(?<![A-Za-z0-9/+=])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])"
+    ),
+    "generic_api_key": re.compile(
+        r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)"
+        r"\b\s*[:=]\s*['\"]?([A-Za-z0-9_\-]{16,64})['\"]?"
+    ),
+    "jwt_token": re.compile(
+        r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"
+    ),
+}
+
+# MD5/SHA1/SHA256 hex-string patterns, used only to validate user-supplied
+# "known bad hash" list entries (not for scanning file content as text).
+HASH_LENGTHS = {32: "md5", 40: "sha1", 64: "sha256"}
+
+
+# --------------------------------------------------------------------------- #
+# Data Structures
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class Finding:
+    """A single IOC match discovered in a file."""
+    ioc_type: str
+    value: str
+    file_path: str
+    matched_blocklist: bool = False  # True if matched a known-bad hash/domain
+
+
+@dataclass
+class ScanReport:
+    """Aggregated results of a full scan run."""
+    scan_target: str
+    started_at: str
+    finished_at: str = ""
+    files_scanned: int = 0
+    files_skipped: int = 0
+    findings: List[Finding] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        return d
+
+
+# --------------------------------------------------------------------------- #
+# Core Scanner
+# --------------------------------------------------------------------------- #
+
+class IOCScanner:
+    """
+    Recursively scans a directory tree for Indicators of Compromise.
+
+    Parameters
+    ----------
+    bad_hashes : Set[str]
+        A set of lowercase, known-malicious file hashes (MD5/SHA1/SHA256)
+        loaded from a threat-intel feed or local list.
+    bad_domains : Set[str]
+        A set of lowercase, known-malicious domain names.
+    """
+
+    def __init__(self, bad_hashes: Set[str] = None, bad_domains: Set[str] = None):
+        self.bad_hashes: Set[str] = bad_hashes or set()
+        self.bad_domains: Set[str] = bad_domains or set()
+
+    # ---------------------------- Hashing -------------------------------- #
+
+    @staticmethod
+    def compute_hashes(file_path: Path) -> Dict[str, str]:
+        """Compute MD5, SHA1, and SHA256 hashes of a file via streamed reads."""
+        md5 = hashlib.md5()
+        sha1 = hashlib.sha1()
+        sha256 = hashlib.sha256()
+        try:
+            with open(file_path, "rb") as f:
+                while True:
+                    chunk = f.read(HASH_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    md5.update(chunk)
+                    sha1.update(chunk)
+                    sha256.update(chunk)
+        except (OSError, PermissionError):
+            return {}
+        return {
+            "md5": md5.hexdigest(),
+            "sha1": sha1.hexdigest(),
+            "sha256": sha256.hexdigest(),
+        }
+
+    def check_hashes(self, file_path: Path) -> List[Finding]:
+        """Compare a file's hashes against the known-bad hash list."""
+        findings: List[Finding] = []
+        if not self.bad_hashes:
+            return findings
+        hashes = self.compute_hashes(file_path)
+        for algo, value in hashes.items():
+            if value.lower() in self.bad_hashes:
+                findings.append(Finding(
+                    ioc_type=f"malicious_hash_{algo}",
+                    value=value,
+                    file_path=str(file_path),
+                    matched_blocklist=True,
+                ))
+        return findings
+
+    # --------------------------- Text Scanning ---------------------------- #
+
+    @staticmethod
+    def _is_probably_text(file_path: Path) -> bool:
+        """Heuristic check: skip known binary extensions and oversized files."""
+        if file_path.suffix.lower() in BINARY_SKIP_EXTENSIONS:
+            return False
+        try:
+            if file_path.stat().st_size > MAX_TEXT_SCAN_SIZE:
+                return False
+        except OSError:
+            return False
+        return True
+
+    def scan_text_content(self, file_path: Path) -> List[Finding]:
+        """Search a file's textual content for regex-based IOCs."""
+        findings: List[Finding] = []
+        if not self._is_probably_text(file_path):
+            return findings
+
+        try:
+            content = file_path.read_text(encoding="utf-8", errors="ignore")
+        except (OSError, PermissionError, UnicodeDecodeError):
+            return findings
+
+        seen: Set[tuple] = set()  # de-duplicate (type, value) within one file
+
+        for ioc_type, pattern in PATTERNS.items():
+            for match in pattern.finditer(content):
+                value = match.group(1) if pattern.groups else match.group(0)
+                key = (ioc_type, value)
+                if key in seen:
+                    continue
+                seen.add(key)
+
+                matched_blocklist = False
+                if ioc_type == "domain" and value.lower() in self.bad_domains:
+                    matched_blocklist = True
+
+                findings.append(Finding(
+                    ioc_type=ioc_type,
+                    value=value,
+                    file_path=str(file_path),
+                    matched_blocklist=matched_blocklist,
+                ))
+        return findings
+
+    # ------------------------------ Driver -------------------------------- #
+
+    def scan_directory(self, root: Path) -> ScanReport:
+        """Walk the directory tree and aggregate all findings into a report."""
+        started = datetime.now(timezone.utc).isoformat()
+        report = ScanReport(scan_target=str(root), started_at=started)
+
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                file_path = Path(dirpath) / name
+                try:
+                    if not file_path.is_file():
+                        continue
+                except OSError:
+                    report.files_skipped += 1
+                    continue
+
+                report.files_scanned += 1
+
+                report.findings.extend(self.check_hashes(file_path))
+                report.findings.extend(self.scan_text_content(file_path))
+
+        report.finished_at = datetime.now(timezone.utc).isoformat()
+        return report
+
+
+# --------------------------------------------------------------------------- #
+# Loaders for external IOC feeds
+# --------------------------------------------------------------------------- #
+
+def load_lines_as_set(path: Path) -> Set[str]:
+    """Load a plain-text file (one entry per line) into a lowercase set."""
+    if not path or not path.exists():
+        return set()
+    values: Set[str] = set()
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip().lower()
+            if line and not line.startswith("#"):
+                values.add(line)
+    return values
+
+
+# --------------------------------------------------------------------------- #
+# Report Writers
+# --------------------------------------------------------------------------- #
+
+def write_json_report(report: ScanReport, output_path: Path) -> None:
+    with open(output_path, "w", encoding="utf-8") as f:
+        json.dump(report.to_dict(), f, indent=2)
+
+
+def write_csv_report(report: ScanReport, output_path: Path) -> None:
+    with open(output_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["ioc_type", "value", "file_path", "matched_blocklist"])
+        for finding in report.findings:
+            writer.writerow([
+                finding.ioc_type,
+                finding.value,
+                finding.file_path,
+                finding.matched_blocklist,
+            ])
+
+
+def print_console_summary(report: ScanReport) -> None:
+    """Print a human-readable summary of the scan to stdout."""
+    print("=" * 70)
+    print("  IOC SCANNER REPORT")
+    print(f"  Copyright (c) {__author__}")
+    print("=" * 70)
+    print(f"Target directory : {report.scan_target}")
+    print(f"Started at       : {report.started_at}")
+    print(f"Finished at      : {report.finished_at}")
+    print(f"Files scanned    : {report.files_scanned}")
+    print(f"Files skipped    : {report.files_skipped}")
+    print(f"Total findings   : {len(report.findings)}")
+    print("-" * 70)
+
+    counts: Dict[str, int] = {}
+    for f in report.findings:
+        counts[f.ioc_type] = counts.get(f.ioc_type, 0) + 1
+
+    if counts:
+        print("Findings by type:")
+        for ioc_type, count in sorted(counts.items(), key=lambda x: -x[1]):
+            print(f"  {ioc_type:25s} : {count}")
+        print("-" * 70)
+
+    blocklisted = [f for f in report.findings if f.matched_blocklist]
+    if blocklisted:
+        print(f"!!! {len(blocklisted)} CONFIRMED MATCHES against known-bad lists !!!")
+        for f in blocklisted[:20]:
+            print(f"  [{f.ioc_type}] {f.value}  <-  {f.file_path}")
+        if len(blocklisted) > 20:
+            print(f"  ... and {len(blocklisted) - 20} more (see full report)")
+    print("=" * 70)
+
+
+# --------------------------------------------------------------------------- #
+# CLI Entry Point
+# --------------------------------------------------------------------------- #
+
+def parse_args(argv: List[str] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="ioc_scanner.py",
+        description=(
+            "IOC Scanner — DFIR / Threat Hunting tool to detect Indicators of "
+            "Compromise (hashes, domains, IPs, emails, BTC wallets, API keys, "
+            "AWS keys, JWT tokens) in a folder. "
+            f"Copyright (c) {__author__}."
+        ),
+    )
+    parser.add_argument(
+        "target", type=str,
+        help="Path to the folder to scan (scanned recursively).",
+    )
+    parser.add_argument(
+        "--bad-hashes", type=str, default=None,
+        help="Path to a text file with known-malicious hashes (one per line).",
+    )
+    parser.add_argument(
+        "--bad-domains", type=str, default=None,
+        help="Path to a text file with known-malicious domains (one per line).",
+    )
+    parser.add_argument(
+        "--output", "-o", type=str, default=None,
+        help="Path to write a JSON report (default: ioc_report_<timestamp>.json).",
+    )
+    parser.add_argument(
+        "--csv", type=str, default=None,
+        help="Optional path to also write a CSV report.",
+    )
+    parser.add_argument(
+        "--quiet", "-q", action="store_true",
+        help="Suppress the console summary (only write report files).",
+    )
+    parser.add_argument(
+        "--version", action="version",
+        version=f"%(prog)s {__version__} — {__copyright__}",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: List[str] = None) -> int:
+    args = parse_args(argv)
+
+    target = Path(args.target).expanduser().resolve()
+    if not target.exists() or not target.is_dir():
+        print(f"Error: '{target}' is not a valid directory.", file=sys.stderr)
+        return 1
+
+    bad_hashes = load_lines_as_set(Path(args.bad_hashes)) if args.bad_hashes else set()
+    bad_domains = load_lines_as_set(Path(args.bad_domains)) if args.bad_domains else set()
+
+    scanner = IOCScanner(bad_hashes=bad_hashes, bad_domains=bad_domains)
+    report = scanner.scan_directory(target)
+
+    if not args.quiet:
+        print_console_summary(report)
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    json_output = Path(args.output) if args.output else Path(f"ioc_report_{timestamp}.json")
+    write_json_report(report, json_output)
+    print(f"\n[+] JSON report written to: {json_output}")
+
+    if args.csv:
+        csv_output = Path(args.csv)
+        write_csv_report(report, csv_output)
+        print(f"[+] CSV report written to: {csv_output}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
